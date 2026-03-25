@@ -693,3 +693,196 @@ required, just swap the `backbone` key in the config.
     ICLR 2024. https://arxiv.org/abs/2309.16588
     > Register tokens suppress artifact activations in background patches of
     > ViT feature maps, improving localization quality.
+
+---
+
+## 12. Dual-split Evaluation & Visualisation Pipeline
+
+### 12.1 Problem
+
+The original code had a single `test_split` config key.  Setting it to `'test'`
+(the KITTI test set, which has **no ground-truth labels**) meant:
+
+* Metric evaluation (`inference()` + `evaluate()`) was impossible during
+  training — the `Tester` was never attached to the `Trainer` because of
+  the guard `if cfg['dataset']['test_split'] != 'test'`.
+* TensorBoard scalar plots (`eval/metric`) were never written.
+* Visualisation panels (`vis/detections`, `vis/depth_attn`) were never logged.
+
+Setting it to `'val'` fixed metrics but meant visualisations only showed
+val-split images (which the model may have "seen" indirectly via evaluation
+feedback loops).
+
+### 12.2 Solution — Two Splits, Three Loaders
+
+| Loader | Config key | Split | Has GT | Used for |
+|---|---|---|---|---|
+| `train_loader` | `train_split` | `train` | Yes | Training |
+| `eval_loader` | `test_split` | `val` | Yes | `Tester.inference()` → `evaluate()` → `eval/metric` scalar |
+| `vis_loader` | `vis_split` | `test` | No | `Tester.visualize()` → `vis/detections` + `vis/depth_attn` images |
+
+`vis_split` is optional — when absent or equal to `test_split`, no extra
+loader is created and `visualize()` falls back to the eval loader.
+
+### 12.3 Files Changed
+
+**`lib/helpers/dataloader_helper.py`** — `build_dataloader()` returns
+`(train_loader, eval_loader, vis_loader)`.  The third loader is built from
+`cfg['vis_split']` only when it differs from `test_split`.
+
+**`lib/helpers/tester_helper.py`** — `Tester.__init__` accepts
+`vis_dataloader=None`.  `visualize()` draws from `vis_dataloader` (test split,
+no GT) when available, otherwise falls back to the eval dataloader.
+
+**`tools/train_val.py`** — Wires the three loaders.  The old
+`test_split != 'test'` guard is removed — `trainer.tester` is now always
+attached, so periodic evaluation + visualisation always runs.
+
+**All configs** (`monodetr.yaml`, `monodetr_dino.yaml`, `_small`, `_base`) —
+`test_split: 'val'`, `vis_split: 'test'`.
+
+### 12.4 Training-loop Trigger
+
+Eval + visualisation fires every `eval_frequency` epochs **and** after the
+very first epoch (epoch 0) to provide a baseline:
+
+```python
+if self.tester is not None and (
+    self.epoch % eval_freq == 0 or epoch == start_epoch
+):
+    self.tester.inference()       # val split → writes prediction files
+    self.tester.evaluate()        # val split → computes metrics (needs GT)
+    ...
+    self.tester.visualize(epoch)  # test split → bbox overlays + A_D heatmaps
+```
+
+### 12.5 TensorBoard Outputs
+
+After these changes every eval epoch produces:
+
+* **Scalars**: `eval/metric`, `train/loss_total`, `train/losses/*`, `train/lr`
+* **Images**: `vis/detections` (bbox overlays on test-split images),
+  `vis/depth_attn` (A_D cross-attention heatmaps on test-split images)
+
+---
+
+## 13. Bug-fix: Depth Attention Map Reshape Crash
+
+### 13.1 Symptom
+
+```
+RuntimeError: shape '[1, 1, 24, 79]' is invalid for input of size 1920
+```
+
+at `vis_helper.py` `_make_attn_panel` → `attn.view(1, 1, H_d, W_d)`.
+
+### 13.2 Root Cause
+
+`log_depth_attn_maps` derived the depth feature map spatial size from
+`img_sizes` — the **original** KITTI image dimensions (e.g. 1242 × 375) — via
+`H_d = H_img // 16, W_d = W_img // 16`.  But the depth predictor and
+`cross_attn_depth` operate on the **padded/resized** input tensor
+(384 × 1280 after KITTI transforms), giving a stride-16 feature map of
+exactly 24 × 80 = 1920 elements.
+
+| Source | Dimensions | ÷ 16 | Product |
+|---|---|---|---|
+| `img_sizes` (original KITTI) | 375 × 1242 | 23 × 77 | 1771 ≠ 1920 |
+| Fallback heuristic | — | 24 × 79 | 1896 ≠ 1920 |
+| `inputs.shape` (padded tensor) | 384 × 1280 | **24 × 80** | **1920** ✓ |
+
+The fallback heuristic (ratio-based factorisation) also failed because 1920
+does not factor cleanly at the guessed aspect ratio.
+
+### 13.3 Dimension Flow
+
+```
+inputs [B, 3, 384, 1280]
+  → backbone stride-16 feature [B, C, 24, 80]
+    → depth_predictor → depth_pos_embed [B, 256, 24, 80]
+      → flatten(2).permute(2,0,1) → [1920, B, 256]   ← key/value
+        → cross_attn_depth → attn_weights [B, Q, 1920]
+```
+
+The correct spatial decomposition is always `inputs.shape[-2] // 16` ×
+`inputs.shape[-1] // 16`, not anything derived from `img_sizes`.
+
+### 13.4 Fix
+
+In `log_depth_attn_maps`, replaced the `img_sizes`-based computation with:
+
+```python
+_, _, H_in, W_in = inputs.shape
+H_d, W_d = H_in // 16, W_in // 16
+```
+
+Added a hard assertion `H_d * W_d == seq_len` to catch any future mismatch
+immediately instead of silently producing garbled heatmaps.
+
+---
+
+## 14. Checkpoint Semantics & TorchScript / ONNX Export
+
+### 14.1 Checkpoint Files
+
+The training loop saves two checkpoint files:
+
+| File | Contents | Updated when |
+|---|---|---|
+| `checkpoint.pth` | **Latest** model + optimizer state (for resuming) | Every `save_frequency` epochs |
+| `checkpoint_best.pth` | **Best** model state (highest eval metric) | Eval metric improves |
+
+`checkpoint.pth` does **not** contain the best weights.  It carries
+`best_result` / `best_epoch` metadata for bookkeeping, but the actual model
+weights are from the most recent periodic save.
+
+When `save_all: True`, each periodic save is written to
+`checkpoint_epoch_<N>.pth` instead of overwriting `checkpoint.pth`.
+
+### 14.2 Automatic Export to TorchScript & ONNX
+
+Every time a checkpoint is written (both periodic and best), the model is
+also exported using an inference-only wrapper:
+
+```python
+class _InferenceWrapper(nn.Module):
+    def forward(self, images, calibs, img_sizes):
+        out = self.model(images, calibs, {}, img_sizes, dn_args=0)
+        return out['pred_logits'], out['pred_boxes'], out['pred_depth']
+```
+
+This gives a clean `(images, calibs, img_sizes) → (logits, boxes, depth)`
+interface.  Two files are produced:
+
+* `<stem>.pt` — TorchScript (via `torch.jit.trace`)
+* `<stem>.onnx` — ONNX (opset 17, dynamic batch axis)
+
+Dummy inputs are sized for KITTI: `[1, 3, 384, 1280]` images,
+`[1, 3, 4]` calibs, `[1, 2]` img\_sizes.
+
+Exports are best-effort — failures are logged as warnings and never
+crash training.  The `onnx` pip package is required for ONNX export
+(added to `requirements.txt`).
+
+### 14.3 Output Directory Example
+
+```
+outputs/monodetr/20260323_120000_resnet50/
+├── checkpoint.pth           # latest (for resume)
+├── checkpoint.pt            # TorchScript of latest
+├── checkpoint.onnx          # ONNX of latest
+├── checkpoint_best.pth      # best eval metric
+├── checkpoint_best.pt       # TorchScript of best
+├── checkpoint_best.onnx     # ONNX of best
+├── train.log
+└── tensorboard/
+```
+
+### 14.4 Tracer Warnings
+
+TorchScript trace emits `TracerWarning` messages for shape-dependent
+conditional branches (e.g. `reference_points.shape[-1] == 2` in the
+deformable attention modules).  These are expected — the traced model
+bakes in the inference-time code path and will be correct for inputs of
+the same spatial size.  For different resolutions, re-trace from the
+`.pth` checkpoint.

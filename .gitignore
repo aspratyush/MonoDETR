@@ -1,0 +1,11 @@
+results.tsv
+outputs/
+logs/
+__pycache__/
+*.pyc
+*.egg-info/
+program.md
+progress.png
+autoresearch.sh
+autoresearch.log
+STOP

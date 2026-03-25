@@ -51,8 +51,10 @@ def run(config: str, evaluate_only: bool = False, gpu_ids: str = None):
     if gpu_ids is not None:
         cfg['trainer']['gpu_ids'] = gpu_ids
 
-    # build dataloader
-    train_loader, test_loader = build_dataloader(cfg['dataset'])
+    # build dataloaders
+    #   eval_loader  — val split (has GT) for metric evaluation
+    #   vis_loader   — test split (no GT) for TensorBoard visualisation (may be None)
+    train_loader, eval_loader, vis_loader = build_dataloader(cfg['dataset'])
 
     # build model
     model, loss = build_model(cfg['model'])
@@ -68,13 +70,13 @@ def run(config: str, evaluate_only: bool = False, gpu_ids: str = None):
         logger.info('###################  Evaluation Only  ##################')
         tester = Tester(cfg=cfg['tester'],
                         model=model,
-                        dataloader=test_loader,
+                        dataloader=eval_loader,
                         logger=logger,
                         train_cfg=cfg['trainer'],
                         model_name=model_name)
         tester.test()
         return
-    #ipdb.set_trace()
+
     #  build optimizer
     optimizer = build_optimizer(cfg['optimizer'], model)
     # build lr scheduler
@@ -84,7 +86,7 @@ def run(config: str, evaluate_only: bool = False, gpu_ids: str = None):
                       model=model,
                       optimizer=optimizer,
                       train_loader=train_loader,
-                      test_loader=test_loader,
+                      test_loader=eval_loader,
                       lr_scheduler=lr_scheduler,
                       warmup_lr_scheduler=warmup_lr_scheduler,
                       logger=logger,
@@ -93,22 +95,19 @@ def run(config: str, evaluate_only: bool = False, gpu_ids: str = None):
 
     tester = Tester(cfg=cfg['tester'],
                     model=trainer.model,
-                    dataloader=test_loader,
+                    dataloader=eval_loader,
                     logger=logger,
                     train_cfg=cfg['trainer'],
                     model_name=model_name,
-                    tb_writer=trainer.tb_writer)
-    if cfg['dataset']['test_split'] != 'test':
-        trainer.tester = tester
+                    tb_writer=trainer.tb_writer,
+                    vis_dataloader=vis_loader)
+    trainer.tester = tester
 
     logger.info('###################  Training  ##################')
     logger.info('Batch Size: %d' % (cfg['dataset']['batch_size']))
     logger.info('Learning Rate: %f' % (cfg['optimizer']['lr']))
 
     trainer.train()
-
-    if cfg['dataset']['test_split'] == 'test':
-        return
 
     logger.info('###################  Testing  ##################')
     logger.info('Batch Size: %d' % (cfg['dataset']['batch_size']))

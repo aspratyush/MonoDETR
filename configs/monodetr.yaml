@@ -5,7 +5,8 @@ dataset:
   type: &dataset_type 'KITTI'
   root_dir: 'data/KITTI'
   train_split: 'train'
-  test_split: 'test'
+  test_split: 'val'
+  vis_split: 'test'            # split for TensorBoard visualisations (no GT needed)
   batch_size: 16
   use_3d_center: True
   class_merging: False

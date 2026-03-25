@@ -10,6 +10,7 @@ from torch.utils.tensorboard import SummaryWriter
 from lib.helpers.save_helper import get_checkpoint_state
 from lib.helpers.save_helper import load_checkpoint
 from lib.helpers.save_helper import save_checkpoint
+from lib.helpers.save_helper import export_model
 
 from utils import misc
 
@@ -104,10 +105,14 @@ class Trainer(object):
                     save_checkpoint(
                         get_checkpoint_state(self.model, self.optimizer, self.epoch, best_result, best_epoch),
                         ckpt_name)
+                    export_model(self.model, ckpt_name)
 
                 # run evaluation every eval_frequency epochs (decoupled from saves)
+                # Also evaluate after the very first epoch (epoch 0) for a baseline.
                 eval_freq = self.cfg.get('eval_frequency', self.cfg['save_frequency'])
-                if self.tester is not None and (self.epoch % eval_freq) == 0:
+                if self.tester is not None and (
+                    self.epoch % eval_freq == 0 or epoch == start_epoch
+                ):
                     self.logger.info("Test Epoch {}".format(self.epoch))
                     self.tester.inference()
                     cur_result = self.tester.evaluate()
@@ -119,6 +124,7 @@ class Trainer(object):
                         save_checkpoint(
                             get_checkpoint_state(self.model, self.optimizer, self.epoch, best_result, best_epoch),
                             ckpt_name)
+                        export_model(self.model, ckpt_name)
                     self.logger.info("Best Result:{}, epoch:{}".format(best_result, best_epoch))
                     self.tester.visualize(self.epoch)
 
@@ -131,7 +137,7 @@ class Trainer(object):
     def train_one_epoch(self, epoch):
         torch.set_grad_enabled(True)
         self.model.train()
-        self.logger.info(">>>>>>> Epoch %d:", epoch)
+        self.logger.info("\n>>>>>>> Epoch %d:", epoch)
 
         progress_bar = tqdm.tqdm(total=len(self.train_loader), leave=(self.epoch+1 == self.cfg['max_epoch']), desc='iters')
         for batch_idx, (inputs, calibs, targets, info) in enumerate(self.train_loader):
@@ -174,7 +180,7 @@ class Trainer(object):
                     self.tb_writer.add_scalar(f'train/losses/{k}', v, global_step)
 
             if batch_idx % 30 == 0:
-                parts = ["---- batch %d ----" % batch_idx,
+                parts = ["\n---- batch %d ----" % batch_idx,
                          "loss_detr: %.2f" % detr_losses_dict_log["loss_detr"]]
                 for key, val in detr_losses_dict_log.items():
                     if key != "loss_detr":

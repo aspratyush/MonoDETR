@@ -11,10 +11,11 @@ import time
 
 class Tester(object):
     def __init__(self, cfg, model, dataloader, logger, train_cfg=None, model_name='monodetr',
-                 tb_writer=None):
+                 tb_writer=None, vis_dataloader=None):
         self.cfg = cfg
         self.model = model
         self.dataloader = dataloader
+        self.vis_dataloader = vis_dataloader  # separate split for visualisation (may be None)
         self.max_objs = dataloader.dataset.max_objs    # max objects per images, defined in dataset
         self.class_name = dataloader.dataset.class_name
         self.output_dir = os.path.join('./' + train_cfg['save_path'], model_name,
@@ -103,9 +104,6 @@ class Tester(object):
             results.update(dets)
             progress_bar.update()
 
-        print("inference on {} images by {}/per image".format(
-            len(self.dataloader), model_infer_time / len(self.dataloader)))
-
         progress_bar.close()
         self.logger.info('inference on {} images, {:.4f}s per image'.format(
             len(self.dataloader), model_infer_time / len(self.dataloader)))
@@ -145,6 +143,9 @@ class Tester(object):
     def visualize(self, epoch: int) -> None:
         """Run a single test batch through the model and log TensorBoard visualisations.
 
+        Uses ``vis_dataloader`` (typically the *test* split — no ground truth)
+        when available, falling back to the eval ``dataloader`` otherwise.
+
         Logs two panels:
           - ``vis/detections``  : input images with predicted 2-D bbox overlays
           - ``vis/depth_attn``  : A_D heatmaps (depth cross-attention from the
@@ -156,7 +157,8 @@ class Tester(object):
 
         from lib.helpers.vis_helper import log_detection_images, log_depth_attn_maps
 
-        batch_iter = iter(self.dataloader)
+        vis_loader = self.vis_dataloader or self.dataloader
+        batch_iter = iter(vis_loader)
         inputs, calibs, targets, info = next(batch_iter)
         inputs   = inputs.to(self.device)
         calibs   = calibs.to(self.device)
