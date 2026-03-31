@@ -5,7 +5,8 @@ dataset:
   type: &dataset_type 'KITTI'
   root_dir: 'data/KITTI'
   train_split: 'train'
-  test_split: 'test'
+  test_split: 'val'
+  vis_split: 'test'            # split for TensorBoard visualisations (no GT needed)
   batch_size: 16
   use_3d_center: True
   class_merging: False
@@ -33,6 +34,9 @@ model:
   device: 'cuda'
 
   # Backbone
+  # Options:
+  #   ResNet family : 'resnet50' (default)
+  #   DINOv3 ConvNeXt: 'convnext_tiny.dinov3_lvd1689m'
   backbone: 'resnet50'
   train_backbone: True
   num_feature_levels: 4
@@ -105,7 +109,9 @@ lr_scheduler:
 trainer:
   max_epoch: 195
   gpu_ids: '1'
-  save_frequency: 1  # checkpoint save interval (in epoch)
+  save_frequency: 5       # checkpoint save interval (epochs)
+  eval_frequency: 10      # run test evaluation every N epochs
+  vis_n_images: 4         # images to show in TensorBoard detection/attn panels
   # resume_model: True
   # pretrain_model: path/to/ckpt
   save_path: 'outputs/'

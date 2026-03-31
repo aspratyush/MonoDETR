@@ -23,26 +23,38 @@ from lib.helpers.utils_helper import create_logger
 from lib.helpers.utils_helper import set_random_seed
 
 
-parser = argparse.ArgumentParser(description='Depth-aware Transformer for Monocular 3D Object Detection')
-parser.add_argument('--config', dest='config', help='settings of detection in yaml format')
-parser.add_argument('-e', '--evaluate_only', action='store_true', default=False, help='evaluation only')
-args = parser.parse_args()
-
-
 def main():
-    assert (os.path.exists(args.config))
-    cfg = yaml.load(open(args.config, 'r'), Loader=yaml.Loader)
+    parser = argparse.ArgumentParser(description='Depth-aware Transformer for Monocular 3D Object Detection')
+    parser.add_argument('--config', dest='config', help='settings of detection in yaml format')
+    parser.add_argument('-e', '--evaluate_only', action='store_true', default=False, help='evaluation only')
+    args = parser.parse_args()
+    run(config=args.config, evaluate_only=args.evaluate_only)
+
+
+def run(config: str, evaluate_only: bool = False, gpu_ids: str = None):
+    assert (os.path.exists(config))
+    cfg = yaml.load(open(config, 'r'), Loader=yaml.Loader)
     set_random_seed(cfg.get('random_seed', 444))
 
     model_name = cfg['model_name']
-    output_path = os.path.join('./' + cfg["trainer"]['save_path'], model_name)
+    backbone_name = cfg['model']['backbone'].replace('.', '_').replace('/', '_')
+    timestamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+    run_dir = '%s_%s' % (timestamp, backbone_name)
+    cfg['trainer']['run_dir'] = run_dir
+    output_path = os.path.join('./' + cfg["trainer"]['save_path'], model_name, run_dir)
     os.makedirs(output_path, exist_ok=True)
 
-    log_file = os.path.join(output_path, 'train.log.%s' % datetime.datetime.now().strftime('%Y%m%d_%H%M%S'))
+    log_file = os.path.join(output_path, 'train.log')
     logger = create_logger(log_file)
 
-    # build dataloader
-    train_loader, test_loader = build_dataloader(cfg['dataset'])
+    # Allow gpu_ids to be overridden from the command line (main.py --cuda)
+    if gpu_ids is not None:
+        cfg['trainer']['gpu_ids'] = gpu_ids
+
+    # build dataloaders
+    #   eval_loader  — val split (has GT) for metric evaluation
+    #   vis_loader   — test split (no GT) for TensorBoard visualisation (may be None)
+    train_loader, eval_loader, vis_loader = build_dataloader(cfg['dataset'])
 
     # build model
     model, loss = build_model(cfg['model'])
@@ -54,17 +66,17 @@ def main():
     else:
         model = torch.nn.DataParallel(model, device_ids=gpu_ids).to(device)
 
-    if args.evaluate_only:
+    if evaluate_only:
         logger.info('###################  Evaluation Only  ##################')
         tester = Tester(cfg=cfg['tester'],
                         model=model,
-                        dataloader=test_loader,
+                        dataloader=eval_loader,
                         logger=logger,
                         train_cfg=cfg['trainer'],
                         model_name=model_name)
         tester.test()
         return
-    #ipdb.set_trace()
+
     #  build optimizer
     optimizer = build_optimizer(cfg['optimizer'], model)
     # build lr scheduler
@@ -74,7 +86,7 @@ def main():
                       model=model,
                       optimizer=optimizer,
                       train_loader=train_loader,
-                      test_loader=test_loader,
+                      test_loader=eval_loader,
                       lr_scheduler=lr_scheduler,
                       warmup_lr_scheduler=warmup_lr_scheduler,
                       logger=logger,
@@ -83,21 +95,19 @@ def main():
 
     tester = Tester(cfg=cfg['tester'],
                     model=trainer.model,
-                    dataloader=test_loader,
+                    dataloader=eval_loader,
                     logger=logger,
                     train_cfg=cfg['trainer'],
-                    model_name=model_name)
-    if cfg['dataset']['test_split'] != 'test':
-        trainer.tester = tester
+                    model_name=model_name,
+                    tb_writer=trainer.tb_writer,
+                    vis_dataloader=vis_loader)
+    trainer.tester = tester
 
     logger.info('###################  Training  ##################')
     logger.info('Batch Size: %d' % (cfg['dataset']['batch_size']))
     logger.info('Learning Rate: %f' % (cfg['optimizer']['lr']))
 
     trainer.train()
-
-    if cfg['dataset']['test_split'] == 'test':
-        return
 
     logger.info('###################  Testing  ##################')
     logger.info('Batch Size: %d' % (cfg['dataset']['batch_size']))
